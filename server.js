@@ -314,26 +314,34 @@ router.get("/", async call => {
       const selected = items[Number(pick) - 1];
       if (!selected) continue;
 
-      // מצב מסונן: אין הורדה או השמעה לפני אישור הזמר.
+
+      // בדיקת אישור או חסימה של הזמר
       if (ARTIST_FILTER) {
         const check = detectArtist(selected);
         console.log("ARTIST FILTER:", check.status, check.name || "(not identified)");
+
         if (check.status === "pending") {
-          await call.read([{ type: "text", data: "הזמר עדיין לא אושר. הבקשה הועברה לבדיקה. אפשר לנסות שוב מאוחר יותר." }],
-            "tap", { max_digits: 1, min_digits: 1, sec_wait: 7 });
-          continue;
+          await call.read([
+            { type: "text", data: "השיר נשלח לבדיקה. לאחר שהבקשה תיבדק ותאושר, אפשר יהיה לשמוע אותו. אפשר לחזור מחר ולנסות שוב." }
+          ], "tap", { max_digits: 1, min_digits: 1, sec_wait: 8 });
+          return call.go_to_folder(BACK_EXT);
         }
+
         if (check.status === "rejected") {
-          await call.read([{ type: "text", data: "הזמר אינו מאושר במערכת. אפשר לבחור שיר אחר." }],
-            "tap", { max_digits: 1, min_digits: 1, sec_wait: 6 });
-          continue;
+          await call.read([
+            { type: "text", data: "הזמר הזה חסום במערכת. לא ניתן להשמיע שירים של זמר זה." }
+          ], "tap", { max_digits: 1, min_digits: 1, sec_wait: 8 });
+          return call.go_to_folder(BACK_EXT);
         }
+
         if (check.status !== "approved") {
-          await call.read([{ type: "text", data: "לא הצלחתי לזהות את הזמר באופן ברור ולכן השיר לא יושמע. אפשר לבחור שיר אחר." }],
-            "tap", { max_digits: 1, min_digits: 1, sec_wait: 7 });
-          continue;
+          await call.read([
+            { type: "text", data: "לא הצלחתי לזהות את הזמר ולכן לא ניתן להשמיע את השיר. אפשר לבחור שיר אחר." }
+          ], "tap", { max_digits: 1, min_digits: 1, sec_wait: 8 });
+          return call.go_to_folder(BACK_EXT);
         }
       }
+
 
       const { name, done } = ensure(selected);
       let ready = have.has(name), giveUp = false;
