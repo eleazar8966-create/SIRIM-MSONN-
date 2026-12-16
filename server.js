@@ -19,6 +19,7 @@ const ARTIST_FILTER = String(process.env.ARTIST_FILTER || "off").toLowerCase() =
 const ADMIN_PASS = process.env.ADMIN_PASS || "";
 const DATA_DIR = process.env.DATA_DIR || (fs.existsSync("/var/data") ? "/var/data" : "/tmp");
 const STATE_FILE = path.join(DATA_DIR, "artist-state.json");
+const PENDING_AUDIO_DIR = path.join(DATA_DIR, "pending-audio");
 const SEED_FILE = path.join(process.cwd(), "artists.json");
 const CACHE_FILE = path.join(DATA_DIR, "songs-cache.json");
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -37,6 +38,7 @@ const say = s => String(s || "")
 const sayTitle = title => say(String(title || "").split("|")[0]) || say(title);
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(PENDING_AUDIO_DIR, { recursive: true });
 let seedArtists = [];
 try { seedArtists = JSON.parse(fs.readFileSync(SEED_FILE, "utf8")); } catch (e) {
   console.error("Cannot read artists.json:", errorText(e));
@@ -66,46 +68,52 @@ function saveCache() {
   catch (e) { console.error("Cache save error:", errorText(e)); }
 }
 
-// זיהוי לפי שדות מטא-דאטה ושם הערוץ/כותרת בלבד.
-function detectArtist(item) {
+// זיהוי זמר. כל בחירת שיר שאינו מאושר נשמרת כבקשה נפרדת,
+// גם כאשר לא הצלחנו לזהות את שם הזמר מתוך תוצאות החיפוש.
+function detectArtist(item, transcript = "", recordingPath = "") {
   const direct = [item.artist, item.performer, item.singer, item.author]
     .filter(Boolean).map(String);
-  const fields = [
-    ...direct,
-    String(item.channel || ""),
-    String(item.title || "").split("|")[0]
-  ].map(x => x.trim()).filter(Boolean);
+  const fields = [...direct, String(item.channel || ""), String(item.title || "")]
+    .map(x => x.trim()).filter(Boolean);
 
   const approved = state.approved.find(a =>
     fields.some(f => normalize(f).includes(normalize(a)))
   );
   if (approved) return { name: approved, status: "approved" };
 
-  let candidate = direct[0] || "";
+  let candidate = direct[0] || String(item.channel || "").trim();
   if (!candidate) {
     const title = String(item.title || "");
     const parts = title.split(/\s(?:-|–|—|\||•)\s/).map(x => x.trim()).filter(Boolean);
     if (parts.length >= 2) candidate = parts.length > 2 ? parts[0] : parts[1];
   }
-  if (!candidate && item.channel) candidate = String(item.channel).trim();
-  candidate = say(candidate).slice(0, 80);
-  if (!candidate || candidate.length < 2) return { name: "", status: "unknown" };
+  candidate = say(candidate).slice(0, 100);
 
   const rejected = state.rejected.find(a => normalize(a) === normalize(candidate));
-  if (rejected) return { name: candidate, status: "rejected" };
-  const pending = state.pending.find(a => normalize(a.artist) === normalize(candidate));
-  if (!pending) {
-    state.pending.push({ id: crypto.randomUUID(), artist: candidate, createdAt: new Date().toISOString() });
-    saveState();
-  }
-  return { name: candidate, status: "pending" };
+  if (candidate && rejected) return { name: candidate, status: "rejected" };
+
+  const pendingId = crypto.randomUUID();
+  state.pending.push({
+    id: pendingId,
+    artist: candidate || "לא זוהה",
+    songTitle: String(item.title || ""),
+    channel: String(item.channel || ""),
+    songId: String(item.id || ""),
+    transcript: String(transcript || ""),
+    recordingPath: String(recordingPath || ""),
+    callerAudioFile: "",
+    songAudioFile: "",
+    createdAt: new Date().toISOString()
+  });
+  saveState();
+  return { name: candidate, status: "pending", pendingId };
 }
 
 // ---------- הקלטה ותמלול ----------
 async function downloadRecording(recordPath) {
   let p = String(recordPath || "").trim();
   if (!p) throw new Error("לא התקבל נתיב הקלטה");
-  if (!p.startsWith("ivr2:")) p = "ivr2:/" + p.replace(/^\/+/, "");
+    if (!p.startsWith("ivr2:")) p = "ivr2:/" + p.replace(/^\/+/, "");
   const params = new URLSearchParams({ token: TOKEN, path: p });
   const response = await fetch("https://www.call2all.co.il/ym/api/DownloadFile?" + params);
   if (!response.ok) throw new Error("שגיאה בהורדת ההקלטה: " + response.status);
@@ -137,7 +145,7 @@ async function recordAndTranscribe(call) {
   const audio = await downloadRecording(recordPath);
   const transcript = await transcribeWithGemini(audio);
   console.log("Transcript:", transcript);
-  return transcript;
+  return { transcript, recordPath: String(recordPath || ""), audio };
 }
 
 // ---------- חיפוש באתר ----------
@@ -237,7 +245,6 @@ function ensure(item) {
   }
   return { name, done: jobs.get(name) };
 }
-
 // ---------- אתר ניהול ----------
 function adminAuth(req, res, next) {
   if (!ADMIN_PASS) return res.status(503).send("ADMIN_PASS לא הוגדר ב-Render");
@@ -253,26 +260,53 @@ function adminAuth(req, res, next) {
 }
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
 function adminPage(message = "") {
-  const pending = state.pending.map(p => `<li><strong>${esc(p.artist)}</strong>
-    <form method="post" action="/admin/approve/${encodeURIComponent(p.id)}"><button>אישור זמר</button></form>
-    <form method="post" action="/admin/reject/${encodeURIComponent(p.id)}"><button class="reject">דחייה</button></form></li>`).join("");
+  const pending = state.pending.map(p => `<li>
+    <strong>זמר: ${esc(p.artist || "לא זוהה")}</strong><br>
+    <span>מה המתקשר אמר: ${esc(p.transcript || "לא התקבל תמלול")}</span><br>
+    <span>השיר שנבחר: ${esc(p.songTitle || "לא התקבל שם שיר")}</span><br>
+    ${p.channel ? `<span>ערוץ/מבצע: ${esc(p.channel)}</span><br>` : ""}
+    ${p.callerAudioFile ? `<p>ההקלטה המקורית של המתקשר:</p><audio controls preload="none" src="/admin/audio/${encodeURIComponent(p.id)}/caller"></audio>` : `<p>ההקלטה המקורית לא נשמרה.</p>`}
+    ${p.songAudioFile ? `<p>השיר שנבחר:</p><audio controls preload="none" src="/admin/audio/${encodeURIComponent(p.id)}/song"></audio>` : `<p>קובץ השיר עדיין לא זמין.</p>`}
+    <small>${esc(p.createdAt || "")}</small><br>
+    <form method="post" action="/admin/approve/${encodeURIComponent(p.id)}" style="display:block">
+      <label>שם הזמר (אפשר לתקן או להקליד ידנית):
+        <input name="artist" required maxlength="100" value="${esc(p.artist === "לא זוהה" ? "" : (p.artist || ""))}" placeholder="הקלד את שם הזמר" style="padding:9px;width:min(90%,320px);margin:6px">
+      </label><button>אישור זמר</button>
+    </form>
+    <form method="post" action="/admin/reject/${encodeURIComponent(p.id)}"><button class="reject">דחייה</button></form>
+  </li>`).join("");
   const approved = state.approved.map(a => `<li>${esc(a)}</li>`).join("");
   return `<!doctype html><html lang="he" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>ניהול זמרים</title><style>body{font-family:Arial,sans-serif;max-width:760px;margin:30px auto;padding:0 16px;background:#f7f7f7;color:#222}section{background:white;padding:18px;border-radius:12px;margin:16px 0}li{padding:12px 0;border-bottom:1px solid #eee}form{display:inline-block;margin:8px 8px 0 0}button{padding:9px 16px;border:0;border-radius:7px;background:#176b3a;color:white;cursor:pointer}.reject{background:#a52b2b}.msg{color:#176b3a}</style>
-  <h1>ניהול זמרים</h1><p class="msg">${esc(message)}</p><section><h2>ממתינים לאישור (${state.pending.length})</h2>
-  ${pending ? `<ul>${pending}</ul>` : "<p>אין זמרים שממתינים לאישור.</p>"}</section>
+  <title>ניהול זמרים ובקשות</title><style>body{font-family:Arial,sans-serif;max-width:760px;margin:30px auto;padding:0 16px;background:#f7f7f7;color:#222}section{background:white;padding:18px;border-radius:12px;margin:16px 0}li{padding:12px 0;border-bottom:1px solid #eee}form{display:inline-block;margin:8px 8px 0 0}audio{display:block;width:min(100%,420px);margin:8px 0}button{padding:9px 16px;border:0;border-radius:7px;background:#176b3a;color:white;cursor:pointer}.reject{background:#a52b2b}.msg{color:#176b3a}</style>
+  <h1>ניהול זמרים ובקשות</h1><p class="msg">${esc(message)}</p><section><h2>בקשות שממתינות לבדיקה (${state.pending.length})</h2>
+  ${pending ? `<ul>${pending}</ul>` : "<p>אין בקשות שממתינות לבדיקה.</p>"}</section>
   <section><h2>זמרים מאושרים (${state.approved.length})</h2><ul>${approved}</ul></section></html>`;
 }
 const adminRouter = express.Router();
 adminRouter.use(adminAuth);
+adminRouter.get("/audio/:id/:kind", (req, res) => {
+  const entry = state.pending.find(p => p.id === req.params.id);
+  if (!entry) return res.status(404).send("הבקשה לא נמצאה");
+  const kind = req.params.kind;
+  const file = kind === "caller" ? entry.callerAudioFile : kind === "song" ? entry.songAudioFile : "";
+  if (!file || !fs.existsSync(file)) return res.status(404).send("קובץ השמע לא נמצא");
+  res.setHeader("Content-Type", kind === "caller" ? "audio/wav" : "audio/mpeg");
+  res.setHeader("Content-Disposition", "inline");
+  fs.createReadStream(file).pipe(res);
+});
 adminRouter.get("/", (req, res) => res.send(adminPage()));
 adminRouter.post("/approve/:id", express.urlencoded({ extended: false }), (req, res) => {
   const index = state.pending.findIndex(p => p.id === req.params.id);
   if (index < 0) return res.status(404).send(adminPage("הבקשה לא נמצאה"));
+  const artist = String(req.body.artist || "").trim().slice(0, 100);
+  if (!artist || normalize(artist) === normalize("לא זוהה")) {
+    return res.status(400).send(adminPage("צריך להקליד את שם הזמר לפני האישור."));
+  }
   const [entry] = state.pending.splice(index, 1);
-  if (!state.approved.some(a => normalize(a) === normalize(entry.artist))) state.approved.push(entry.artist);
-  state.rejected = state.rejected.filter(a => normalize(a) !== normalize(entry.artist));
-  saveState(); res.send(adminPage(`הזמר ${entry.artist} אושר. חיפושים חדשים יוכלו להתנגן.`));
+  entry.artist = artist;
+  if (!state.approved.some(a => normalize(a) === normalize(artist))) state.approved.push(artist);
+  state.rejected = state.rejected.filter(a => normalize(a) !== normalize(artist));
+  saveState(); res.send(adminPage(`הזמר ${artist} אושר. חיפושים חדשים יוכלו להתנגן.`));
 });
 adminRouter.post("/reject/:id", express.urlencoded({ extended: false }), (req, res) => {
   const index = state.pending.findIndex(p => p.id === req.params.id);
@@ -288,8 +322,15 @@ router.get("/", async call => {
   try {
     for (let round = 0; round < 15; round++) {
       let said = "";
+      let recordingPath = "";
+      let recordingAudio = null;
       for (let attempt = 0; attempt < 3 && !said; attempt++) {
-        try { said = await recordAndTranscribe(call); }
+        try {
+          const recorded = await recordAndTranscribe(call);
+          said = recorded.transcript;
+          recordingPath = recorded.recordPath;
+          recordingAudio = recorded.audio;
+        }
         catch (e) { console.error("Transcription error:", errorText(e)); }
         if (!said && attempt < 2) await call.read([{ type: "text", data: "לא הצלחתי להבין ננסה שוב" }], "tap",
           { max_digits: 1, min_digits: 1, sec_wait: 2 });
@@ -309,7 +350,7 @@ router.get("/", async call => {
       const menu = items.map((item, i) => `לשיר ${i + 1}, ${sayTitle(item.title)}`).join(", ");
       const pick = String(await call.read([{ type: "text", data: say(`מצאתי תוצאות עבור ${said} ${menu} לחיפוש חדש הקש 9 ליציאה הקש 0`) }],
         "tap", { max_digits: 1, min_digits: 1, sec_wait: 15 }) || "");
-      if (pick === "0") return call.go_to_folder(BACK_EXT);
+            if (pick === "0") return call.go_to_folder(BACK_EXT);
       if (pick === "9") continue;
       const selected = items[Number(pick) - 1];
       if (!selected) continue;
@@ -317,10 +358,31 @@ router.get("/", async call => {
 
       // בדיקת אישור או חסימה של הזמר
       if (ARTIST_FILTER) {
-        const check = detectArtist(selected);
+        const check = detectArtist(selected, said, recordingPath);
         console.log("ARTIST FILTER:", check.status, check.name || "(not identified)");
 
         if (check.status === "pending") {
+          const entry = state.pending.find(p => p.id === check.pendingId);
+          if (entry) {
+            try {
+              if (recordingAudio && recordingAudio.length) {
+                const callerFile = path.join(PENDING_AUDIO_DIR, `${entry.id}-caller.wav`);
+                fs.writeFileSync(callerFile, recordingAudio);
+                entry.callerAudioFile = callerFile;
+              }
+              saveState();
+            } catch (e) {
+              console.error("Could not save caller recording:", errorText(e));
+            }
+            // שמירת השיר מתבצעת ברקע, כדי לא לעכב את המתקשר.
+            fetchMp3(selected).then(songBuffer => {
+              const songFile = path.join(PENDING_AUDIO_DIR, `${entry.id}-song.mp3`);
+              fs.writeFileSync(songFile, songBuffer);
+              entry.songAudioFile = songFile;
+              saveState();
+              console.log("Pending song audio saved:", entry.id);
+            }).catch(e => console.error("Could not save selected song:", errorText(e)));
+          }
           await call.read([
             { type: "text", data: "השיר נשלח לבדיקה. לאחר שהבקשה תיבדק ותאושר, אפשר יהיה לשמוע אותו. אפשר לחזור מחר ולנסות שוב." }
           ], "tap", { max_digits: 1, min_digits: 1, sec_wait: 8 });
